@@ -102,7 +102,7 @@ class FeatureStore:
                 if total <= budget:
                     break
 
-    def object_features(self, key, picture, detector, resolution=768, colour=False):
+    def object_features(self, key, read_picture, detector, resolution=768, colour=False):
         key = (
             "object-"
             + hashlib.sha256(f"{key}:{detector.revision()}:{resolution}:{colour}:v1".encode()).hexdigest()
@@ -132,13 +132,13 @@ class FeatureStore:
             except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
                 path.unlink(missing_ok=True)
         self.object_misses += 1
-        arrays = detector.scene(picture, resolution, colour)
+        arrays = detector.scene(read_picture(), resolution, colour)
         if shutil.disk_usage(self.folder).free < 256 * 1024**2:
             raise UserError("فضای دیسک برای ذخیرهٔ ویژگی‌های مدل تشخیص کافی نیست.")
         temporary = self.folder / f"{key}-{uuid.uuid4().hex}.tmp"
         try:
             with temporary.open("xb") as stream:
-                np.savez_compressed(stream, **{k: v.astype(np.float16) for k, v in arrays.items()})
+                np.savez(stream, **{k: v.astype(np.float16) for k, v in arrays.items()})
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)

@@ -9,10 +9,17 @@ import time
 import uuid
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageStat
 
 from .errors import UserError
+from .scene_source import output_size
 from .workshop import box_tuple, intersection_over_union, rect_dict
+
+QUERY_ANGLES = {
+    "fast": (0,),
+    "balanced": (0, 90, 180, 270),
+    "detailed": (0, 90, 180, 270, 45, 135, 225, 315),
+}
 
 
 class SemanticSearch:
@@ -64,7 +71,7 @@ class SemanticSearch:
         ).strip()
         if not references and not instruction:
             raise UserError("یک عکس نمونه بده یا خواسته‌ات را برای هوش مصنوعی بنویس.")
-        if quality not in ("fast", "balanced", "detailed"):
+        if quality not in QUERY_ANGLES:
             raise UserError("کیفیت پردازش معتبر نیست.")
         if mode != "complete":
             raise UserError(
@@ -82,6 +89,10 @@ class SemanticSearch:
             columns = math.ceil((box[2] - box[0]) / span)
             rows = math.ceil((box[3] - box[1]) / span)
             grids.append(dict(factor=factor, span=span, columns=columns, rows=rows, count=columns * rows))
+            if columns == rows == 1:
+                # Larger single-tile grids would see exactly the same pixels
+                # at the same model resolution.
+                break
         settings = dict(
             method="similar",
             match_mode="instances",
@@ -99,7 +110,7 @@ class SemanticSearch:
                 else profile["excluded_description"]
                 if profile
                 else ""
-            ),
+            ).strip(),
             prepared=prepared,
             quality=quality,
             scope=rect_dict(box),
@@ -112,7 +123,7 @@ class SemanticSearch:
             scene_fingerprint=self.similar.feature_store.fingerprint(scene),
             detector_revision=self.engine.objects.revision(),
             assistant_revision=self.engine.assistant.revision(),
-            algorithm="native-owl-instance-v2",
+            algorithm="native-owl-instance-v3-rotated-queries",
             colour_evidence=False,
         )
         scan = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
@@ -141,15 +152,12 @@ class SemanticSearch:
         return picture
 
     def _query(self, picture, colour, resolution):
-        data = np.asarray(picture.convert("RGB"))
-        key = hashlib.sha256(
-            str((picture.size, colour, resolution)).encode()
-            + data.tobytes()
-            + self.engine.objects.revision().encode()
-        ).hexdigest()
+        digest = hashlib.sha256(str((picture.size, colour, resolution)).encode())
+        digest.update(picture.tobytes())
+        digest.update(self.engine.objects.revision().encode())
         folder = self.similar.folder / "object-queries"
         folder.mkdir(exist_ok=True)
-        path = folder / f"{key}.npy"
+        path = folder / f"{digest.hexdigest()}.npy"
         if path.is_file():
             try:
                 vectors = np.load(path, allow_pickle=False)
@@ -160,10 +168,27 @@ class SemanticSearch:
                 path.unlink(missing_ok=True)
         vectors = self.engine.objects.image_query(picture, resolution, colour)
         temporary = path.with_name(path.name + "-" + uuid.uuid4().hex + ".tmp")
-        with temporary.open("wb") as stream:
-            np.save(stream, vectors, allow_pickle=False)
-        temporary.replace(path)
+        try:
+            with temporary.open("xb") as stream:
+                np.save(stream, vectors, allow_pickle=False)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return vectors
+
+    def _query_views(self, job, picture, colour, resolution, angles):
+        vectors = []
+        fill = tuple(round(channel) for channel in ImageStat.Stat(picture).mean)
+        for angle in angles:
+            job.check()
+            if angle:
+                rotated = picture.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor=fill)
+                # Each added view is a small reference inference, independent
+                # of the resolution and number of tiles in the scene.
+                vectors.append(self._query(rotated, colour, 384))
+            else:
+                vectors.append(self._query(picture, colour, resolution))
+        return np.concatenate(vectors, axis=0)
 
     def search(self, job, threshold=0.12, **options):
         if not math.isfinite(threshold) or not 0.01 <= threshold <= 0.99:
@@ -212,16 +237,14 @@ class SemanticSearch:
         understood = settings["guidance"]
         colour = understood["use_colour"]
         resolution = {"fast": 512, "balanced": 768, "detailed": 960}[settings["quality"]]
+        angles = QUERY_ANGLES[settings["quality"]]
         images, image_ids = [], []
         regions = understood.get("reference_regions", [])
         for i, reference in enumerate(references):
             job.update(2, f"آماده‌سازی نمونهٔ تصویری {i + 1} از {len(references)}")
             job.check()
-            images.extend(
-                self._query(
-                    self._image(reference["id"], regions[i] if i < len(regions) else None), colour, resolution
-                )
-            )
+            picture = self._image(reference["id"], regions[i] if i < len(regions) else None)
+            images.append(self._query_views(job, picture, colour, resolution, angles))
             image_ids.append(reference["id"])
         image_vectors = np.array(images, np.float32) if images else None
         text_vectors = self.engine.objects.text_queries(understood["detector_phrases"])
@@ -229,7 +252,7 @@ class SemanticSearch:
         for negative in settings["negative_references"]:
             picture = self._image(negative["id"])
             if np.asarray(picture.convert("L"), np.float32).std() >= 3:
-                negative_vectors.extend(self._query(picture, colour, resolution))
+                negative_vectors.extend(self._query_views(job, picture, colour, resolution, angles))
         negative_vectors = np.asarray(negative_vectors, np.float32) if negative_vectors else None
         exclusions = (
             self.similar.learning.exclusions(settings["group"], settings["scene"])
@@ -275,10 +298,14 @@ class SemanticSearch:
                         min(right, x0 + grid["span"] + margin),
                         min(bottom, y0 + grid["span"] + margin),
                     )
-                    picture = reader.read(outer, resolution, exact=True)
-                    feature_key = f"{settings['scene_fingerprint']}:{outer}:{picture.size}"
+                    size = output_size(outer[2] - outer[0], outer[3] - outer[1], resolution)
+                    feature_key = f"{settings['scene_fingerprint']}:{outer}:{size}"
                     features = store.object_features(
-                        feature_key, picture, self.engine.objects, resolution, colour
+                        feature_key,
+                        lambda outer=outer: reader.read(outer, resolution, exact=True),
+                        self.engine.objects,
+                        resolution,
+                        colour,
                     )
                     classified = self.engine.objects.classify(
                         features,
@@ -287,12 +314,15 @@ class SemanticSearch:
                         negative_vectors,
                         text_required=bool(settings["instruction"]),
                     )
-                    boxes = self.engine.objects.boxes(features, picture.width, picture.height)
+                    boxes = self.engine.objects.boxes(features, *size)
+                    sx, sy = (outer[2] - outer[0]) / size[0], (outer[3] - outer[1]) / size[1]
+                    # A patch can resemble the query even when the detector
+                    # found little evidence of an object at that patch.
+                    scores = classified["scores"] * np.sqrt(classified["objectness"])
                     candidates = []
-                    for i in np.flatnonzero(classified["scores"] >= 0.01):
+                    for i in np.flatnonzero(scores >= 0.01):
                         job.check()
                         b = boxes[i]
-                        sx, sy = (outer[2] - outer[0]) / picture.width, (outer[3] - outer[1]) / picture.height
                         bounds = (
                             round(outer[0] + b[0] * sx),
                             round(outer[1] + b[1] * sy),
@@ -311,7 +341,7 @@ class SemanticSearch:
                             for e in exclusions
                         ):
                             continue
-                        candidates.append((bounds, float(classified["scores"][i]), int(i)))
+                        candidates.append((bounds, float(scores[i]), int(i)))
                     records = []
                     for bounds, score, i in local_suppress(candidates, 0.4):
                         image_score = (

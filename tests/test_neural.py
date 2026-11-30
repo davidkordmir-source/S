@@ -14,6 +14,7 @@ from conftest import wait_job
 from fastapi.testclient import TestClient
 from neural_support import AssistantDouble, NeuralDouble
 from offline_support import scene_bytes
+from PIL import Image, ImageDraw
 from scipy.special import expit
 
 from atlas.errors import UserError
@@ -21,6 +22,7 @@ from atlas.jobs import Job
 from atlas.object_detector import ObjectDetector
 from atlas.offline_assistant import OfflineAssistant
 from atlas.offline_server import OfflineServices, create_app
+from atlas.scene_source import SceneReader
 from atlas.visual_features import unit
 from atlas.workshop import Workshop
 
@@ -67,7 +69,7 @@ def test_cached_head_matches_transformers_learned_head():
     np.testing.assert_allclose(actual, torch.sigmoid(logits[0]).max(dim=-1).values.numpy(), atol=2e-6)
 
 
-def test_text_only_search_reuses_scene_on_new_instruction_and_threshold(tmp_path):
+def test_text_only_search_reuses_scene_on_new_instruction_and_threshold(tmp_path, monkeypatch):
     engine = NeuralDouble()
     w = Workshop(tmp_path, engine)
     scene = w.import_scene(scene_bytes(), "scene.png", Job("import"))["scene"]["id"]
@@ -80,12 +82,21 @@ def test_text_only_search_reuses_scene_on_new_instruction_and_threshold(tmp_path
     assert len(engine.assistant.last_pictures) == 1  # real scene context also in text-only mode
     w.similarity.search(Job("scan"), **options, threshold=0.8)
     assert engine.objects.vision_calls == 1 and engine.assistant.calls == 1
+    regions_read = []
+    original_read = SceneReader.read
+
+    def record_read(self, bounds, maximum, **options):
+        regions_read.append(bounds)
+        return original_read(self, bounds, maximum, **options)
+
+    monkeypatch.setattr(SceneReader, "read", record_read)
     next_result = w.similarity.search(Job("scan"), **(options | dict(instruction="یک درخواست متفاوت")))
     assert engine.objects.vision_calls == 1 and next_result["settings"]["neural_cache"]["hits"] == 1
+    assert not regions_read
     cache = next((w.similarity.feature_store.folder).glob("object-*.npz"))
     cache.write_bytes(b"corrupt")
     w.similarity.search(Job("scan"), **(options | dict(instruction="درخواست سوم")))
-    assert engine.objects.vision_calls == 2
+    assert engine.objects.vision_calls == 2 and len(regions_read) == 1
 
 
 def test_profile_description_clear_archive_and_restore_preserve_samples(tmp_path):
@@ -231,6 +242,50 @@ def test_image_only_neural_search_does_not_invent_or_generate_a_language_plan(tm
     assert result["detections"] and result["settings"]["native_image_guidance"]
     assert engine.assistant.calls == 0
     assert "assistant" not in result and "assistant" not in result["settings"]
+
+
+def test_balanced_photo_search_uses_rotated_queries_and_counts_reference_once(tmp_path, monkeypatch):
+    engine = NeuralDouble()
+    workshop = Workshop(tmp_path, engine)
+    scene = workshop.import_scene(scene_bytes(), "scene.png", Job("import"))["scene"]["id"]
+    picture = Image.new("RGB", (75, 45), (35, 35, 35))
+    ImageDraw.Draw(picture).rectangle((0, 0, 14, 9), fill=(255, 255, 255))
+    stream = io.BytesIO()
+    picture.save(stream, "PNG")
+    reference = workshop.similarity.add_file(stream.getvalue(), "reference.png")
+    queries = []
+
+    def image_query(view, resolution, colour):
+        queries.append(view.size)
+        vector = np.zeros((1, 512), np.float32)
+        vector[0, int(view.height > view.width)] = 1
+        return vector
+
+    monkeypatch.setattr(engine.objects, "image_query", image_query)
+    make_features = engine.objects.scene
+
+    def scene_with_background(*args):
+        features = make_features(*args)
+        features["classes"][2] = features["classes"][0]
+        features["objectness"][2] = -8
+        return features
+
+    monkeypatch.setattr(engine.objects, "scene", scene_with_background)
+    result = workshop.similarity.search(
+        Job("search"),
+        match_mode="instances",
+        scene=scene,
+        reference=reference["id"],
+        quality="balanced",
+        threshold=0.75,
+    )
+    assert queries == [(75, 45), (45, 75), (75, 45), (45, 75)]
+    assert len(result["detections"]) == 2
+    assert all(
+        row["matched_reference"] == reference["id"] and row["support"] == 1 for row in result["detections"]
+    )
+    assert result["settings"]["windows"] == engine.objects.vision_calls == 1
+    assert engine.assistant.calls == 0
 
 
 def test_machine_plan_cannot_feed_persian_to_the_english_detector():

@@ -10,12 +10,12 @@ export type SimilarControl = { settings: unknown; ready: boolean; label: string 
 type Props = { onSearchChange: (control: SimilarControl) => void;
   scene: Scene | null; reference: Reference | null; setReference: (item: Reference | null) => void;
   groupId: string; setGroupId: (id: string) => void; onTrainingChange: () => void; onMembersChange: (members: Reference[]) => void;
-  revision: number; busy: boolean; available: boolean; aiAvailable: boolean; scope: Rect | null; clearScope: () => void;
+  revision: number; busy: boolean; available: boolean; detectorAvailable: boolean; assistantAvailable: boolean; scope: Rect | null; clearScope: () => void;
   setTool: (tool: Tool) => void; start: (request: () => Promise<Job>) => void; job: Job | null;
 };
 type Group = { id: string; name: string; description?: string; excluded_description?: string; total?: number; enabled?: number; references?: Reference[] };
 type Plan = { windows: number; completed: number };
-export default function SimilarityPanel({ scene, reference, setReference, groupId, setGroupId, onTrainingChange, onMembersChange, revision, busy, available, aiAvailable, scope, clearScope, setTool, onSearchChange, start, job }: Props) {
+export default function SimilarityPanel({ scene, reference, setReference, groupId, setGroupId, onTrainingChange, onMembersChange, revision, busy, available, detectorAvailable, assistantAvailable, scope, clearScope, setTool, onSearchChange, start, job }: Props) {
   const [matchMode,setMatchMode] = useState<'instances'|'exact'>('instances');
   const [instruction,setInstruction] = useState(''),[excluded,setExcluded]=useState(''),[prepared,setPrepared]=useState('');
   const [quality,setQuality]=useState<'fast'|'balanced'|'detailed'>('balanced');
@@ -87,6 +87,7 @@ export default function SimilarityPanel({ scene, reference, setReference, groupI
     catch (e) { setError((e as Error).message); } finally { setUploading(false); }
   };
   const active = members.filter(r => r.enabled && r.label !== 0 && r.partition !== 'test');
+  const needsAssistant = !!(instruction.trim() || excluded.trim() || prepared);
   const signature = members.map(r => `${r.id}:${r.enabled}:${r.label}:${r.partition}`).join(',');
   const settings = { match_mode: matchMode, instruction, excluded_description: excluded, prepared: prepared||null, quality, scene: scene?.id, reference: reference?.id, group: groupId || null, width, height, threshold, scope, broad, rotate, intelligent, ...precision, mode: matchMode==='instances'?'complete':precision.mode };
   const precisionSignature=JSON.stringify(precision);
@@ -100,14 +101,17 @@ export default function SimilarityPanel({ scene, reference, setReference, groupI
     return () => { stopped = true; clearTimeout(timer); };
   }, [scene?.id, reference?.id, groupId, signature, width, height, scope, broad, rotate, intelligent, precisionSignature, busy, uploading, matchMode, instruction, excluded, prepared, quality]);
   useEffect(() => {
-    onSearchChange({ settings, ready: !uploading && !!scene && !!plan && (matchMode==='instances' ? aiAvailable&&!!(active.length||instruction.trim()) : !!reference&&!!active.length&&(!intelligent||available)), label: plan && plan.completed === plan.windows ? 'به‌روزرسانی نتایج مشابه' : plan?.completed ? 'ادامهٔ جست‌وجوی مشابه' : 'پیداکردن موارد مشابه' });
-  }, [scene?.id, reference?.id, groupId, signature, width, height, threshold, scope, broad, rotate, intelligent, available, plan, uploading, precisionSignature, onSearchChange, matchMode, instruction, excluded, prepared, quality, aiAvailable]);
+    const canSearch = matchMode === 'instances'
+      ? detectorAvailable && (!needsAssistant || assistantAvailable) && !!(active.length || instruction.trim())
+      : !!reference && !!active.length && (!intelligent || available);
+    onSearchChange({ settings, ready: !uploading && !!scene && !!plan && canSearch, label: plan && plan.completed === plan.windows ? 'به‌روزرسانی نتایج مشابه' : plan?.completed ? 'ادامهٔ جست‌وجوی مشابه' : 'پیداکردن موارد مشابه' });
+  }, [scene?.id, reference?.id, groupId, signature, width, height, threshold, scope, broad, rotate, intelligent, available, plan, uploading, precisionSignature, onSearchChange, matchMode, instruction, excluded, prepared, quality, detectorAvailable, assistantAvailable, needsAssistant]);
   const changeWidth = (value: number) => { setWidth(value); if (locked && reference) setHeight(Math.max(8, Math.min(8192, Math.round(value * reference.height / reference.width)))); };
   const changeHeight = (value: number) => { setHeight(value); if (locked && reference) setWidth(Math.max(8, Math.min(8192, Math.round(value * reference.width / reference.height)))); };
   return <section className="similarity-panel step-section" aria-label="آموزش هدف با یک یا چند نمونه">
     <div className="step-heading"><span className="step-number">۲</span><h2>جست‌وجو با هوش مصنوعی آفلاین</h2><Target size={17} /></div>
     <div className="mode-switch"><button aria-label="تشخیص هم‌نوع‌ها" className={matchMode==='instances'?'active':''} disabled={busy} onClick={()=>{setMatchMode('instances');setThreshold(.12);}}>تشخیص هم‌نوع‌ها</button><button aria-label="تطابق دقیق" className={matchMode==='exact'?'active':''} disabled={busy} onClick={()=>{setMatchMode('exact');setThreshold(.55);}}>تطابق دقیق</button></div>
-    <p className="hint">عکس، متن، یا هر دو را بده. یک نمونه کافی است. برای آموزش بهتر، چند عکس واضح از همان هدف و زاویه‌های مختلف اضافه کن.</p>
+    <p className="hint">{matchMode === 'instances' ? 'برای یافتن موارد هم‌نوع، یک عکس، توضیح یا هر دو را بده.' : 'برای یافتن همان شکل و چیدمان، عکس مرجع و اندازهٔ تقریبی هدف روی تصویر اصلی را بده.'}</p>
     <div className="new-concept"><input aria-label="نام هدف تصویری جدید" value={newName} disabled={busy || uploading} onChange={e => setNewName(e.target.value)} placeholder="هدف جدید؛ مثلاً سوله یا زمین مشخص" onKeyDown={e => { if (e.key === 'Enter') create(); }} /><button title="ساخت هدف تصویری" disabled={busy || uploading || !newName.trim()} onClick={create}><Plus size={17} /></button></div>
     {groups.length > 0 && <label className="field-label">هدف تصویری<select aria-label="هدف تصویری" disabled={busy || uploading} value={groupId} onChange={e => { setGroupId(e.target.value); post(`/workspace/reference-groups/${e.target.value}/select`).catch(e => setError(e.message)); onTrainingChange(); }}>{groups.map(g => <option key={g.id} value={g.id}>{g.name} · {fa(g.enabled ?? members.filter(r => r.enabled && r.label !== 0 && r.partition !== 'test').length)} نمونهٔ فعال</option>)}</select></label>}
     {groupId && <div className="target-name"><input aria-label="نام هدف تصویری" value={name} disabled={busy || uploading} onChange={e => setName(e.target.value)} /><button title="ذخیره نام هدف" disabled={busy || uploading || !name.trim()} onClick={() => mutate(`/workspace/reference-groups/${groupId}`, 'PATCH', {name}, false)}><Check size={15} /></button><button title="حذف هدف تصویری" disabled={busy||uploading} onClick={async()=>{setUploading(true);try{await api(`/workspace/reference-groups/${groupId}`,{method:'DELETE'});setDeleted({id:groupId,name});setReference(null);setGroupId('');await load('');onTrainingChange();}catch(e){setError((e as Error).message);}finally{setUploading(false);}}}><Trash2 size={15}/></button></div>}
@@ -116,9 +120,9 @@ export default function SimilarityPanel({ scene, reference, setReference, groupI
       <label className="field-label">خواستهٔ جست‌وجو<textarea aria-label="خواستهٔ جست‌وجو" value={instruction} maxLength={8000} disabled={busy||uploading} placeholder="آزادانه بنویس چه چیزی پیدا کنم؛ عکس نمونه اختیاری است." onChange={e=>{setInstruction(e.target.value);setPrepared('');}}/></label>
       <details className="assistant-details"><summary>توضیح موارد نامطلوب</summary><label className="field-label">مواردی که نمی‌خواهم<textarea aria-label="موارد نامطلوب" value={excluded} maxLength={8000} disabled={busy||uploading} onChange={e=>{setExcluded(e.target.value);setPrepared('');}}/></label></details>
       {groupId&&<div className="assistant-actions"><button disabled={busy||uploading} onClick={()=>mutate(`/workspace/reference-groups/${groupId}`,'PATCH',{description:instruction,excluded_description:excluded})}>ذخیرهٔ توضیحات هدف</button><button disabled={busy||uploading} onClick={()=>{setInstruction('');setExcluded('');setPrepared('');mutate(`/workspace/reference-groups/${groupId}`,'PATCH',{description:'',excluded_description:''});}}>پاک‌کردن توضیحات</button></div>}
-      <details className="assistant-details"><summary>گفت‌وگو با هوش مصنوعی آفلاین</summary><AssistantPanel group={groupId} scene={scene} busy={busy||uploading} available={aiAvailable} job={job} start={start} usePlan={(message,key)=>{setInstruction(message);setExcluded('');setPrepared(key);}}/></details>
-      <label className="field-label">دقت بررسی<select aria-label="دقت تشخیص هم‌نوع‌ها" value={quality} disabled={busy} onChange={e=>setQuality(e.target.value as typeof quality)}><option value="fast">سریع · یک مقیاس</option><option value="balanced">متعادل · دو مقیاس</option><option value="detailed">ریزتر · سه مقیاس</option></select></label>
-      <p className="hint">در هر حالت تمام محدوده بررسی می‌شود. حالت ریزتر برای هدف‌های کوچک‌تر زمان بیشتری می‌خواهد. امتیاز مدل احتمال قطعی درست‌بودن نیست.</p>
+      <details className="assistant-details"><summary>گفت‌وگو با هوش مصنوعی آفلاین</summary><AssistantPanel group={groupId} scene={scene} busy={busy||uploading} available={assistantAvailable} job={job} start={start} usePlan={(message,key)=>{setInstruction(message);setExcluded('');setPrepared(key);}}/></details>
+      <label className="field-label">دقت بررسی<select aria-label="دقت تشخیص هم‌نوع‌ها" value={quality} disabled={busy} onChange={e=>setQuality(e.target.value as typeof quality)}><option value="fast">سریع · یک مقیاس</option><option value="balanced">متعادل · تا دو مقیاس</option><option value="detailed">ریزتر · تا سه مقیاس</option></select></label>
+      <p className="hint">در هر حالت تمام محدوده بررسی می‌شود. حالت‌های متعادل و ریزتر جهت‌های بیشتری از عکس مرجع را می‌سنجند. حالت ریزتر برای هدف‌های کوچک‌تر زمان بیشتری می‌خواهد.</p>
     </>}
     <div className="training-upload-options"><label>نوع عکس<select aria-label="نوع عکس آموزشی" value={uploadLabel} disabled={busy||uploading} onChange={e=>setUploadLabel(Number(e.target.value) as 0|1)}><option value={1}>هدف</option><option value={0}>غیرهدف</option></select></label><label>کاربرد<select aria-label="کاربرد عکس آموزشی" value={partition} disabled={busy||uploading} onChange={e=>setPartition(e.target.value as 'train'|'test')}><option value="train">آموزش</option><option value="test">آزمون مستقل</option></select></label></div>
     <button className="reference-drop" disabled={busy || uploading} onClick={() => input.current?.click()}

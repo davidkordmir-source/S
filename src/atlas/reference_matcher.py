@@ -39,6 +39,8 @@ class ReferenceMatcher:
         self.angles = ANGLES if settings["rotate"] else (0,)
         self.scales = (0.5, 0.65, 0.8, 1, 1.25, 1.6, 2) if settings["broad"] else (0.8, 1, 1.25)
         self.sample = functools.lru_cache(maxsize=4)(self._sample)
+        self.templates = functools.lru_cache(maxsize=4)(self._templates)
+        self.local_reference = functools.lru_cache(maxsize=8)(self._local_reference)
         self.bank = []
         self.negative_bank = []
         self.negative_ids = {r["id"] for r in settings.get("negative_references", [])}
@@ -65,6 +67,15 @@ class ReferenceMatcher:
                     "نمونه تقریباً فقط رنگ یکنواخت دارد؛ عکسی با لبه، شکل یا بافت مشخص بده یا این نمونه را غیرفعال کن."
                 )
             return shape_picture(source)
+
+    def _local_reference(self, id, size=None):
+        if size is None:
+            reference = self.sample(id).copy()
+            reference.thumbnail((384, 384), Image.Resampling.LANCZOS)
+        else:
+            reference = self.sample(id).resize(size, Image.Resampling.LANCZOS)
+        mask = self.similarity.segmentation.mask(id, reference.size)
+        return reference, mask, geometry.local_features(reference, mask)
 
     def features(self, id):
         folder = self.similarity.folder / "features"
@@ -107,10 +118,7 @@ class ReferenceMatcher:
             **{k: np.asarray([f[k] for f in details], np.float32) for k in ("cls", "pooled", "spatial")},
         )
         values["aerial"] = np.asarray(self.similarity.workshop.engine.aerial(pictures), np.float32)
-        geo = self.sample(id).copy()
-        geo.thumbnail((384, 384), Image.Resampling.LANCZOS)
-        mask = self.similarity.segmentation.mask(id, geo.size)
-        points, descriptors = geometry.local_features(geo, mask)
+        geo, _, (points, descriptors) = self.local_reference(id)
         values.update(
             geo_points=points,
             geo_desc=descriptors if descriptors is not None else np.empty((0, 128), np.float32),
@@ -143,59 +151,65 @@ class ReferenceMatcher:
         ):
             raise UserError("کش هندسی نمونه معتبر نیست.")
 
-    def templates(self, factor):
-        for view_index, view in enumerate(self.views):
-            sample = self.sample(view["id"])
-            for scale in self.scales:
-                size = (
-                    max(8, round(view["width"] * scale / factor)),
-                    max(8, round(view["height"] * scale / factor)),
-                )
-                resized = sample.resize(size, Image.Resampling.LANCZOS)
-                foreground = self.similarity.segmentation.mask(view["id"], size)
-                for angle in self.angles:
-                    rotated = resized.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
-                    valid = None
-                    if foreground is not None or angle % 90:
-                        mask = (
-                            Image.fromarray(foreground)
-                            if foreground is not None
-                            else Image.new("L", resized.size, 255)
-                        ).rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
-                        valid = (np.asarray(mask) > 250).astype(np.uint8) * 255
-                    yield view_index, np.asarray(rotated).copy(), angle, valid
+    def _templates(self, view_index):
+        view = self.views[view_index]
+        sample = self.sample(view["id"]).convert("L")
+        factor = self.settings["factor"]
+        templates = []
+        for scale in self.scales:
+            size = (
+                max(8, round(view["width"] * scale / factor)),
+                max(8, round(view["height"] * scale / factor)),
+            )
+            resized = sample.resize(size, Image.Resampling.LANCZOS)
+            foreground = self.similarity.segmentation.mask(view["id"], size)
+            for angle in self.angles:
+                self.job.check()
+                rotated = resized.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+                template = np.asarray(rotated)
+                if template.astype(np.float32).std() < 3:
+                    continue
+                edges = structural(template)
+                if edges.std() < 1e-3:
+                    continue
+                valid = None
+                if foreground is not None or angle % 90:
+                    mask = (
+                        Image.fromarray(foreground)
+                        if foreground is not None
+                        else Image.new("L", resized.size, 255)
+                    ).rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+                    valid = (np.asarray(mask) > 250).astype(np.uint8) * 255
+                templates.append((template, edges, angle, valid))
+        return templates
 
     def proposals(self, picture, sx, sy, span, x0, y0, box, suppress):
-        image = np.asarray(picture)
+        image = np.asarray(picture.convert("L"))
         edges = structural(image)
-        candidates, by_view = [], {}
-        for view, template, angle, valid in self.templates(self.settings["factor"]):
-            self.job.check()
-            th, tw = template.shape[:2]
-            if th > image.shape[0] or tw > image.shape[1]:
-                continue
-            if template.astype(np.float32).std() < 3:
-                continue
-            gray = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED, mask=valid)
-            template_edges = structural(template)
-            if template_edges.std() < 1e-3:
-                continue
-            edge = cv2.matchTemplate(edges, template_edges, cv2.TM_CCOEFF_NORMED, mask=valid)
-            gray, edge = (np.nan_to_num(v, nan=-1, posinf=-1, neginf=-1) for v in (gray, edge))
-            values = np.maximum(0.75 * gray + 0.25 * edge, edge)
-            lx = min(values.shape[1], max(0, math.ceil(min(span, box[2] - x0) / sx)))
-            ly = min(values.shape[0], max(0, math.ceil(min(span, box[3] - y0) / sy)))
-            for px, py, confidence in peaks(values[:ly, :lx], 0.35, min(tw, th) / 2):
-                b = (
-                    round(x0 + px * sx),
-                    round(y0 + py * sy),
-                    min(box[2], round(x0 + (px + tw) * sx)),
-                    min(box[3], round(y0 + (py + th) * sy)),
+        candidates = []
+        lx = max(0, math.ceil(min(span, box[2] - x0) / sx))
+        ly = max(0, math.ceil(min(span, box[3] - y0) / sy))
+        for view in range(len(self.views)):
+            proposals = []
+            for template, template_edges, angle, valid in self.templates(view):
+                self.job.check()
+                th, tw = template.shape
+                if th > image.shape[0] or tw > image.shape[1]:
+                    continue
+                gray = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED, mask=valid)
+                edge = cv2.matchTemplate(edges, template_edges, cv2.TM_CCOEFF_NORMED, mask=valid)
+                gray, edge = (
+                    np.nan_to_num(v, copy=False, nan=-1, posinf=-1, neginf=-1) for v in (gray, edge)
                 )
-                by_view.setdefault(view, []).append(
-                    (b, confidence, view, angle, float(gray[py, px]), float(edge[py, px]))
-                )
-        for proposals in by_view.values():
+                values = np.maximum(0.75 * gray[:ly, :lx] + 0.25 * edge[:ly, :lx], edge[:ly, :lx])
+                for px, py, confidence in peaks(values, 0.35, min(tw, th) / 2):
+                    b = (
+                        round(x0 + px * sx),
+                        round(y0 + py * sy),
+                        min(box[2], round(x0 + (px + tw) * sx)),
+                        min(box[3], round(y0 + (py + th) * sy)),
+                    )
+                    proposals.append((b, confidence, view, angle, float(gray[py, px]), float(edge[py, px])))
             candidates.extend(suppress(proposals))
         if self.bank:
             refs = [
@@ -237,16 +251,21 @@ class ReferenceMatcher:
                 features.append((b, confidence, None, 0, None, None))
             candidates.extend(suppress(features, overlap=0.7))
         if self.settings.get("fine_pose"):
+            self.job.check()
+            tile_features = geometry.local_features(picture)
             for view in self.views:
                 size = (
                     max(8, round(view["width"] / self.settings["factor"])),
                     max(8, round(view["height"] / self.settings["factor"])),
                 )
-                reference = self.sample(view["id"]).resize(size, Image.Resampling.LANCZOS)
-                mask = self.similarity.segmentation.mask(view["id"], size)
+                _, _, reference_features = self.local_reference(view["id"], size)
                 poses = []
-                for pose in geometry.pose_proposals(
-                    reference, mask, picture, self.job.check, 3 if self.settings["broad"] else 1.6
+                for pose in geometry.poses_from_features(
+                    reference_features,
+                    size,
+                    tile_features,
+                    self.job.check,
+                    3 if self.settings["broad"] else 1.6,
                 ):
                     q = pose["quad"]
                     px, py = q.min(axis=0)
@@ -346,11 +365,8 @@ class ReferenceMatcher:
                             crop.size,
                         )
                     else:
-                        reference = self.sample(view["id"]).copy()
-                        reference.thumbnail((384, 384), Image.Resampling.LANCZOS)
-                        proof = geometry.verify(
-                            reference, crop, self.similarity.segmentation.mask(view["id"], reference.size)
-                        )
+                        reference, _, features = self.local_reference(view["id"])
+                        proof = geometry.verify_features(*features, reference.size, *candidate_geo, crop.size)
                     if proof["status"] == "verified":
                         reference_image = self.sample(view["id"]).copy()
                         reference_image.thumbnail((384, 384), Image.Resampling.LANCZOS)

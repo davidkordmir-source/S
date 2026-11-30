@@ -206,6 +206,22 @@ def test_continuous_pose_and_perspective_verified_with_inliers():
     assert verify(reference, Image.new("RGB", candidate.size))["status"] == "insufficient"
 
 
+def test_scene_poses_find_multiple_copies_without_ratio_test_competition():
+    rng = np.random.default_rng(891)
+    texture = cv2.GaussianBlur(rng.integers(0, 256, (110, 125), dtype=np.uint8), (3, 3), 0)
+    scene = np.full((315, 510), 127, np.uint8)
+    positions = [(20, 25), (190, 25), (360, 25), (90, 180)]
+    for x, y in positions:
+        scene[y : y + 110, x : x + 125] = texture
+    scene[180:290, 295:420] = np.fliplr(texture)
+
+    poses = list(pose_proposals(Image.fromarray(texture), None, Image.fromarray(scene), lambda: None))
+    assert len(poses) == len(positions)
+    for x, y in positions:
+        expected = np.array([[x, y], [x + 125, y], [x + 125, y + 110], [x, y + 110]])
+        assert any(np.allclose(pose["quad"], expected, atol=2) for pose in poses)
+
+
 def test_compute_preferences_and_directml_failure_are_observable(tmp_path, monkeypatch):
     compute = Compute(tmp_path, tmp_path / "model.onnx")
     monkeypatch.setattr(compute, "capabilities", lambda: (False, False))

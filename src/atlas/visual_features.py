@@ -166,7 +166,8 @@ def dense_proposals(
 
 def structural(picture):
     """Exposure/color tolerant gradient magnitude, retaining spatial geometry."""
-    gray = cv2.cvtColor(picture, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray = picture if picture.ndim == 2 else cv2.cvtColor(picture, cv2.COLOR_RGB2GRAY)
+    gray = gray.astype(np.float32)
     gray = cv2.GaussianBlur(gray, (3, 3), 0.6)
     dx, dy = cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1)
     return cv2.magnitude(dx, dy)

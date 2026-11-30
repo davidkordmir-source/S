@@ -139,7 +139,15 @@ class ObjectDetector:
         def scores(queries):
             if queries is None or not len(queries):
                 return None
-            cosine = np.einsum("nc,qc->nq", classes, unit(np.asarray(queries, np.float32)), optimize=False)
+            vectors = unit(np.asarray(queries, np.float32))
+            if vectors.ndim == 3:
+                # Alternatives belong to one uploaded reference. Use its
+                # best view and count the reference once in the support.
+                cosine = np.full((len(classes), len(vectors)), -1, dtype=np.float32)
+                for view in vectors.transpose(1, 0, 2):
+                    np.maximum(cosine, np.einsum("nc,qc->nq", classes, view, optimize=False), out=cosine)
+            else:
+                cosine = np.einsum("nc,qc->nq", classes, vectors, optimize=False)
             return expit((cosine + scene["shift"][:, None]) * scene["scale"][:, None])
 
         image_matrix, text_matrix, negative_matrix = scores(images), scores(texts), scores(negatives)

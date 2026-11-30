@@ -6,13 +6,11 @@ import math
 
 import cv2
 import numpy as np
-from PIL import Image
-
-from .visual_features import shape_picture
+from PIL import Image, ImageOps
 
 
 def local_features(picture, mask=None):
-    image = np.asarray(shape_picture(picture).convert("L"))
+    image = np.asarray(ImageOps.autocontrast(picture.convert("L")))
     points, descriptors = cv2.SIFT_create(nfeatures=1000, contrastThreshold=0.025).detectAndCompute(
         image, mask
     )
@@ -33,18 +31,20 @@ def matches(reference, target):
     ]
 
 
-def fit_pose(reference_points, target_points, pairs, size):
+def fit_pose(reference_points, target_points, pairs, size, *, scene_search=False):
     if len(pairs) < 6:
         return None
     source = np.array([reference_points[p.queryIdx] for p in pairs], np.float32)
     target = np.array([target_points[p.trainIdx] for p in pairs], np.float32)
-    matrix, inliers = cv2.findHomography(source, target, cv2.RANSAC, 3, maxIters=2000, confidence=0.995)
+    method = cv2.USAC_PROSAC if scene_search else cv2.RANSAC
+    matrix, inliers = cv2.findHomography(source, target, method, 3, maxIters=2000, confidence=0.995)
     if matrix is None or inliers is None or not np.isfinite(matrix).all():
         return None
     valid = inliers.ravel().astype(bool)
-    count = int(valid.sum())
-    fraction = count / len(pairs)
-    if count < 6 or fraction < 0.35:
+    # SIFT can emit several orientations at one location. Count each
+    # reference location once when deciding whether there is enough evidence.
+    count = len(np.unique(source[valid], axis=0))
+    if count < 6:
         return None
     coverage = cv2.contourArea(cv2.convexHull(source[valid])) / max(1, size[0] * size[1])
     if coverage < 0.08:
@@ -52,6 +52,15 @@ def fit_pose(reference_points, target_points, pairs, size):
     corners = np.array([[[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]]], np.float32)
     quad = cv2.perspectiveTransform(corners, matrix)[0]
     if not np.isfinite(quad).all() or not cv2.isContourConvex(quad):
+        return None
+    total = len(pairs)
+    if scene_search:
+        # Other copies in the tile have their own pose. Only use nearby
+        # correspondences to judge the consistency of this projection.
+        inside = np.all((target >= quad.min(axis=0)) & (target <= quad.max(axis=0)), axis=1)
+        total = int(np.count_nonzero(inside | valid))
+    fraction = int(valid.sum()) / total
+    if fraction < 0.35:
         return None
     area = abs(cv2.contourArea(quad))
     scale = (area / max(1, size[0] * size[1])) ** 0.5
@@ -106,19 +115,31 @@ def verify_features(rp, rd, reference_size, tp, td, candidate_size):
 
 
 def pose_proposals(reference, reference_mask, tile, check, maximum_scale=5):
-    rp, rd = local_features(reference, reference_mask)
-    tp, td = local_features(tile)
-    remaining = matches(rd, td)
-    # One set of reference descriptors can identify multiple disjoint instances.
+    yield from poses_from_features(
+        local_features(reference, reference_mask), reference.size, local_features(tile), check, maximum_scale
+    )
+
+
+def poses_from_features(reference_features, reference_size, tile_features, check, maximum_scale):
+    rp, rd = reference_features
+    tp, td = tile_features
+    if rd is None or td is None or len(rd) < 6 or len(td) < 6:
+        return
+    # Match each scene point to the reference. Matching in the opposite
+    # direction makes identical copies each other's nearest-neighbour decoys.
+    ranked = []
+    for a, b in cv2.BFMatcher(cv2.NORM_L2).knnMatch(td, rd, k=2):
+        if a.distance < 0.75 * b.distance:
+            ranked.append((a.distance / b.distance, cv2.DMatch(a.trainIdx, a.queryIdx, a.distance)))
+    remaining = [pair for _, pair in sorted(ranked, key=lambda candidate: candidate[0])]
     while len(remaining) >= 6:
         check()
-        pose = fit_pose(rp, tp, remaining, reference.size)
+        pose = fit_pose(rp, tp, remaining, reference_size, scene_search=True)
         if pose is None:
             break
         if pose["scale"] <= maximum_scale:
             yield pose
-        inlier_indices = {p.trainIdx for p, keep in zip(remaining, pose["valid"], strict=True) if keep}
-        remaining = [p for p in remaining if p.trainIdx not in inlier_indices]
+        remaining = [p for p, keep in zip(remaining, pose["valid"], strict=True) if not keep]
 
 
 def rectify(reference, candidate, quad):
