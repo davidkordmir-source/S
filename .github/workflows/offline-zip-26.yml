@@ -1,0 +1,80 @@
+name: Atlas Scout ZIP for Windows and source
+on:
+  push:
+    branches: [atlas-download-offline.26]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: atlas-v0.8.0-offline.26
+      SOURCE_COMMIT: fa2697f3160ba0c2f19566884946eb3bf4a56d29
+      BUNDLE_NAME: AtlasScout-0.8.0-offline.26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - name: Download and verify published Windows installer
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/atlas-release"
+          cd "$RUNNER_TEMP/atlas-release"
+          release="https://github.com/davidkordmir-source/S/releases/download/$RELEASE_TAG"
+          for asset in SHA256SUMS.txt AtlasScout-Package.json AtlasScout-Setup.exe AtlasScout-Windows.part{01..04}; do
+            curl --fail --silent --show-error --location --retry 2 --max-time 300 --output "$asset" "$release/$asset"
+          done
+          sha256sum --strict --check <<'DIGESTS'
+          1b609deac326ed837f74d54381f519dc315252c196228ec3cd818df6b18735f8  SHA256SUMS.txt
+          f1752a1d7d824877b3498f2aca412a47aadfc5a494c0ec48eb5285165829e0c2  AtlasScout-Package.json
+          DIGESTS
+          sha256sum --strict --check SHA256SUMS.txt
+      - name: Package the exact release source and verified installer
+        shell: bash
+        run: |
+          zip="$RUNNER_TEMP/$BUNDLE_NAME.zip"
+          git archive --format=zip --prefix="$BUNDLE_NAME/Source/" --output="$zip" "$SOURCE_COMMIT"
+          python3 - "$zip" "$RUNNER_TEMP/atlas-release" <<'PY'
+          import json
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          target, release = map(Path, sys.argv[1:])
+          root = os.environ["BUNDLE_NAME"]
+          manifest = json.loads((release / "AtlasScout-Package.json").read_text(encoding="utf-8"))
+          names = ["AtlasScout-Setup.exe", *(p["name"] for p in manifest["parts"]),
+                   "AtlasScout-Package.json", "SHA256SUMS.txt"]
+          instructions = (
+              "۱. فایل ZIP را کامل استخراج کن.\n"
+              "۲. نصب‌کننده و چهار فایل part را در پوشهٔ Windows کنار هم نگه دار.\n"
+              "۳. AtlasScout-Setup.exe را اجرا کن و پوشه‌ای تازه برای نصب انتخاب کن.\n"
+              "سورس همین انتشار در پوشهٔ Source است.\n"
+              + os.environ["SOURCE_COMMIT"] + "\n"
+          )
+          with zipfile.ZipFile(target, "a", allowZip64=True) as archive:
+              archive.writestr(f"{root}/Start-Here.txt", instructions.encode("utf-8-sig"))
+              for name in names:
+                  archive.write(release / name, f"{root}/Windows/{name}")
+          with zipfile.ZipFile(target) as archive:
+              if archive.comment != os.environ["SOURCE_COMMIT"].encode():
+                  raise RuntimeError("Source commit marker differs")
+              if bad_file := archive.testzip():
+                  raise RuntimeError(f"ZIP check failed for {bad_file}")
+          print(f"Verified {target.name} ({target.stat().st_size:,} bytes)")
+          PY
+      - name: Upload the single ZIP without a second archive
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: ${{ runner.temp }}/${{ env.BUNDLE_NAME }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record download URL
+        env:
+          DOWNLOAD_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: printf '[Download Atlas Scout ZIP](%s)\n' "$DOWNLOAD_URL" >> "$GITHUB_STEP_SUMMARY"
